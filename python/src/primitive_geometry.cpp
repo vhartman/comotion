@@ -93,9 +93,15 @@ bool Scene::relevant(const Mode &m, int a, int b,
 }
 
 bool Scene::valid_q(const double *q) const {
-  for (int j = 0; j < int(joints.size()); ++j)
-    if (!std::isfinite(q[j]) || q[j] < limits[j][0] || q[j] > limits[j][1])
+  for (int j = 0; j < int(joints.size()); ++j) {
+    if (!std::isfinite(q[j]))
       return false;
+    // Permit floating-point roundoff at a bound, not geometric slack.
+    double roundoff = 8 * std::numeric_limits<double>::epsilon() *
+                      std::max(1., std::abs(q[j]));
+    if (q[j] < limits[j][0] - roundoff || q[j] > limits[j][1] + roundoff)
+      return false;
+  }
   return true;
 }
 
