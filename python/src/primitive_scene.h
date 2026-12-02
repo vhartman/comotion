@@ -216,6 +216,8 @@ class Scene {
   }
   Eigen::Vector3d box_extent(int i) const;
   bool convex_pair(int a, int b) const;
+  double capsule_box_gap(int capsule, int box,
+                         const std::vector<Pose<double>> &g) const;
   struct Convex {
     int kind;
     Eigen::Vector3d size, center;

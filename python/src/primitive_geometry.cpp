@@ -1,5 +1,9 @@
 #include "primitive_scene.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 namespace comotion_python::primitive {
 Eigen::Vector3d Scene::box_extent(int i) const {
   if (kinds[i] == 1)
@@ -11,6 +15,74 @@ Eigen::Vector3d Scene::box_extent(int i) const {
 
 bool Scene::convex_pair(int a, int b) const {
   return kinds[a] != 0 && kinds[b] != 0 && (kinds[a] != 2 || kinds[b] != 2);
+}
+
+// Exact capsule-box clearance: distance from the capsule's core segment (local z, half-length h) to the box (half
+// extents) minus the radius; positive means disjoint. In the box frame the squared distance of the segment point at
+// parameter u is a sum of squared face excesses, a convex piecewise quadratic in u whose pieces end where a coordinate
+// crosses a face plane; each piece is minimised in closed form. Returns -inf when the core segment touches or enters
+// the box (the clearance is then at most -radius; the caller keeps MPR for that depth). MPR overestimates elongated
+// contacts: 15.9 mm instead of 6.5 mm for a UR link capsule on a box in rai.four_arm_stacking, over the 10 mm
+// tolerance of the scene, which made a pick goal invalid.
+double Scene::capsule_box_gap(int capsule, int box,
+                              const std::vector<Pose<double>> &g) const {
+  const auto &C = g[capsule].m;
+  const auto &B = g[box].m;
+  double r = sizes[capsule][0], h = sizes[capsule][1];
+  Eigen::Vector3d half = sizes[box], p0, dv;
+  for (int i = 0; i < 3; ++i) {
+    // segment from (center - h z) to (center + h z), in the box frame
+    double c = 0., z = 0.;
+    for (int k = 0; k < 3; ++k) {
+      c += (C[4 * k + 3] - B[4 * k + 3]) * B[4 * k + i];
+      z += C[4 * k + 2] * B[4 * k + i];
+    }
+    p0[i] = c - h * z;
+    dv[i] = 2 * h * z;
+  }
+  double cuts[8];
+  int n = 0;
+  cuts[n++] = 0.;
+  cuts[n++] = 1.;
+  for (int i = 0; i < 3; ++i)
+    if (std::abs(dv[i]) > 1e-300)
+      for (double plane : {half[i], -half[i]}) {
+        double u = (plane - p0[i]) / dv[i];
+        if (u > 0. && u < 1.)
+          cuts[n++] = u;
+      }
+  std::sort(cuts, cuts + n);
+  double best = std::numeric_limits<double>::infinity();
+  for (int k = 0; k + 1 < n; ++k) {
+    double lo = cuts[k], hi = cuts[k + 1], mid = 0.5 * (lo + hi);
+    // on this piece each coordinate is above, below or inside its slab: excess = alpha + beta u (or 0)
+    double qa = 0., qb = 0., qc = 0.;
+    for (int i = 0; i < 3; ++i) {
+      double x = p0[i] + mid * dv[i], alpha, beta;
+      if (x > half[i]) {
+        alpha = p0[i] - half[i];
+        beta = dv[i];
+      } else if (x < -half[i]) {
+        alpha = -p0[i] - half[i];
+        beta = -dv[i];
+      } else
+        continue;
+      qa += beta * beta;
+      qb += 2 * alpha * beta;
+      qc += alpha * alpha;
+    }
+    auto value = [&](double u) { return std::max(0., (qa * u + qb) * u + qc); };
+    double piece = std::min(value(lo), value(hi));
+    if (qa > 0.) {
+      double u = -qb / (2 * qa);
+      if (u > lo && u < hi)
+        piece = std::min(piece, value(u));
+    }
+    best = std::min(best, piece);
+  }
+  if (!(best > 0.))
+    return -std::numeric_limits<double>::infinity();
+  return std::sqrt(best) - r;
 }
 
 void Scene::support(const void *object, const ccd_vec3_t *direction,
@@ -108,6 +180,8 @@ bool Scene::valid_q(const double *q) const {
 bool Scene::pair_valid(int a, int b, const std::vector<Pose<double>> &g) const {
   if (kinds[a] == 1 && kinds[b] == 1) // exact; MPR overestimates elongated pairs
     return clearance<double>(a, b, g) >= 0;
+  if ((kinds[a] == 1 && kinds[b] == 2) || (kinds[a] == 2 && kinds[b] == 1))
+    return kinds[a] == 1 ? capsule_box_gap(a, b, g) >= 0 : capsule_box_gap(b, a, g) >= 0;
   if (convex_pair(a, b))
     return clearance<double>(a, b, g) > 0 || (convex_depth(a, b, g) <= 0);
   if (kinds[a] != 2 || kinds[b] != 2)
@@ -145,6 +219,14 @@ double Scene::pair_depth(int a, int b,
                          const std::vector<Pose<double>> &g) const {
   if (kinds[a] == 1 && kinds[b] == 1) // exact; MPR overestimates elongated pairs
     return std::max(0., -clearance<double>(a, b, g));
+  if ((kinds[a] == 1 && kinds[b] == 2) || (kinds[a] == 2 && kinds[b] == 1)) {
+    double gap = kinds[a] == 1 ? capsule_box_gap(a, b, g) : capsule_box_gap(b, a, g);
+    if (gap >= 0.)
+      return 0.;
+    if (std::isfinite(gap)) // the core segment is outside the box: exact depth
+      return -gap;
+    return clearance<double>(a, b, g) > 0 ? 0. : convex_depth(a, b, g);
+  }
   if (convex_pair(a, b))
     return clearance<double>(a, b, g) > 0 ? 0. : convex_depth(a, b, g);
   const auto &A = g[a].m;
